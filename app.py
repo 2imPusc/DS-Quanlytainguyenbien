@@ -7,6 +7,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.preprocessing import StandardScaler
 import warnings
+import joblib
 warnings.filterwarnings('ignore')
 
 # Cấu hình trang
@@ -249,6 +250,16 @@ def load_mlp_model(model_path='mlp_best_weights.pth'):
         st.error(traceback.format_exc())
         return None
 
+@st.cache_resource
+def load_mlp_scaler(scaler_path='standard_scaler.pkl'):
+    """Load StandardScaler cho MLP"""
+    try:
+        scaler = joblib.load(scaler_path)
+        return scaler
+    except Exception as e:
+        st.error(f"Lỗi khi load scaler: {str(e)}")
+        return None
+
 def predict_future_lstm(model, historical_data, forecast_steps=30):
     """Dự đoán tương lai bằng LSTM"""
     if model is None:
@@ -414,38 +425,42 @@ def predict_future_lstm(model, historical_data, forecast_steps=30):
         st.error(traceback.format_exc())
         return None
 
-def predict_aquaculture_capability(model, features):
+def predict_aquaculture_capability(model, features, scaler=None):
     """Dự đoán khả năng nuôi trồng bằng MLP"""
     if model is None:
         return None, None
-    
+
     try:
         model.eval()
         with torch.no_grad():
-            # Chuyển đổi features sang tensor
+            # Chuyển đổi features sang numpy array
             if isinstance(features, list):
-                features_array = np.array(features)
+                features_array = np.array(features, dtype=np.float32)
             else:
-                features_array = features
-            
+                features_array = np.array(features, dtype=np.float32)
+
             # Đảm bảo đúng kích thước (model cần 19 features)
-            input_size = 19  # Model thực tế cần 19 features
+            input_size = 19
             if len(features_array) < input_size:
-                # Padding với giá trị trung bình hoặc 0
                 features_array = np.pad(features_array, (0, input_size - len(features_array)), mode='constant', constant_values=0)
             elif len(features_array) > input_size:
-                # Cắt bớt nếu nhiều hơn
                 features_array = features_array[:input_size]
-            
-            features_tensor = torch.FloatTensor(features_array.reshape(1, -1))
-            
+
+            # Chuẩn hóa dữ liệu bằng scaler (giống như khi training)
+            if scaler is not None:
+                features_scaled = scaler.transform(features_array.reshape(1, -1))
+            else:
+                features_scaled = features_array.reshape(1, -1)
+
+            features_tensor = torch.FloatTensor(features_scaled)
+
             # Dự đoán
             prediction = model(features_tensor)
-            
+
             # Model có 3 classes, sử dụng softmax
             probabilities = torch.softmax(prediction, dim=1)
             max_prob, predicted_class = probabilities.max(1)
-            
+
             # Trả về class được dự đoán và xác suất
             return predicted_class.item(), max_prob.item()
     except Exception as e:
@@ -461,6 +476,7 @@ st.sidebar.markdown("---")
 # Load models
 lstm_model = load_lstm_model()
 mlp_model = load_mlp_model()
+mlp_scaler = load_mlp_scaler()
 
 if lstm_model is not None:
     st.sidebar.success("✅ Đã load mô hình LSTM")
@@ -716,58 +732,15 @@ with tab1:
                                 aquaculture_classes = []
                                 aquaculture_probs = []
                                 
-                                # Tạo mapping từ tên feature LSTM sang index MLP
-                                # MLP features: [temperature, ph, dissolved_oxygen, ammonia, nitrite, nitrate, 
-                                #                turbidity, salinity, alkalinity, hardness, tds, conductivity, 
-                                #                bod, cod, tss, phosphate, coliform, chlorophyll, secchi_depth]
-                                lstm_to_mlp_map = {
-                                    'Temperature (°C)': 0,
-                                    'pH': 1,
-                                    'Dissolved Oxygen (mg/L)': 2,
-                                    'Unionised Ammonia (mg/L)': 3,
-                                    '5-day Biochemical Oxygen Demand (mg/L)': 12,  # BOD
-                                    'Chemical Oxygen Demand (mg/kg)': 13,  # COD
-                                    'Suspended Solids (mg/L)': 14,  # TSS
-                                    'Orthophosphate Phosphorus (mg/L)': 15,  # Phosphate
-                                    'Faecal Coliforms (cfu/100mL)': 16,  # Coliform
-                                    'Secchi Disc Depth (M)': 18,  # Secchi depth
-                                    'Salinity (psu)': 7  # Salinity
-                                }
-                                
-                                # Lặp qua từng dự đoán (số hàng = forecast_steps)
+                                # LSTM và MLP dùng cùng 19 features theo cùng thứ tự
+                                # nên có thể truyền trực tiếp predictions sang MLP
                                 num_predictions = predictions.shape[0] if predictions.ndim > 1 else len(predictions)
                                 for pred_idx in range(num_predictions):
-                                    # Tạo feature vector cho MLP (19 features)
-                                    mlp_features = np.zeros(19)
-                                    
-                                    # Lấy giá trị từ predictions và map sang MLP features
-                                    for i, feat_name in enumerate(feature_names):
-                                        if feat_name in lstm_to_mlp_map and i < predictions.shape[1]:
-                                            mlp_idx = lstm_to_mlp_map[feat_name]
-                                            if mlp_idx < 19:
-                                                # Đảm bảo giá trị không âm
-                                                mlp_features[mlp_idx] = max(0, predictions[pred_idx, i])
-                                    
-                                    # Điền các giá trị mặc định cho các features không có trong LSTM
-                                    if mlp_features[4] == 0:  # nitrite
-                                        mlp_features[4] = 0.1
-                                    if mlp_features[5] == 0:  # nitrate
-                                        mlp_features[5] = 10.0
-                                    if mlp_features[6] == 0:  # turbidity
-                                        mlp_features[6] = 5.0
-                                    if mlp_features[8] == 0:  # alkalinity
-                                        mlp_features[8] = 100.0
-                                    if mlp_features[9] == 0:  # hardness
-                                        mlp_features[9] = 150.0
-                                    if mlp_features[10] == 0:  # tds
-                                        mlp_features[10] = 300.0
-                                    if mlp_features[11] == 0:  # conductivity
-                                        mlp_features[11] = 500.0
-                                    if mlp_features[17] == 0:  # chlorophyll
-                                        mlp_features[17] = 5.0
-                                    
+                                    # Lấy 19 giá trị dự đoán từ LSTM (đã đúng thứ tự cho MLP)
+                                    mlp_features = np.maximum(predictions[pred_idx, :19], 0)
+
                                     # Dự đoán khả năng nuôi trồng
-                                    predicted_class, probability = predict_aquaculture_capability(mlp_model, mlp_features)
+                                    predicted_class, probability = predict_aquaculture_capability(mlp_model, mlp_features, mlp_scaler)
                                     
                                     if predicted_class is not None:
                                         class_names = ["Kém", "Trung bình", "Tốt"]
@@ -792,112 +765,8 @@ with tab1:
                                 # Giá trị càng cao (gần 100%) nghĩa là mô hình càng chắc chắn về kết quả
                                 df_predictions['Độ tin cậy (%)'] = aquaculture_probs
                             
-                            # Hiển thị bảng
-                            st.dataframe(df_predictions, use_container_width=True)
-                            
-                            # Thống kê về khả năng nuôi trồng
-                            if mlp_model is not None and 'Khả năng Nuôi trồng' in df_predictions.columns:
-                                st.subheader("📊 Thống kê Khả năng Nuôi trồng")
-
-                                col_stat1, col_stat2, col_stat3, col_stat4 = st.columns(4)
-                                with col_stat1:
-                                    good_count = (df_predictions['Mức độ'] == 'Tốt').sum()
-                                    st.metric("🟢 Tốt", f"{good_count}/{forecast_steps}")
-                                with col_stat2:
-                                    medium_count = (df_predictions['Mức độ'] == 'Trung bình').sum()
-                                    st.metric("🟡 Trung bình", f"{medium_count}/{forecast_steps}")
-                                with col_stat3:
-                                    poor_count = (df_predictions['Mức độ'] == 'Kém').sum()
-                                    st.metric("🔴 Kém", f"{poor_count}/{forecast_steps}")
-                                # with col_stat4:
-                                #     avg_prob = df_predictions['Độ tin cậy (%)'].mean()
-                                #     st.metric("Độ tin cậy TB", f"{avg_prob:.1f}%", 
-                                #              help="Xác suất trung bình từ mô hình MLP về độ chắc chắn của phân loại khả năng nuôi trồng")
-                            
-                            # Cho phép chọn feature để vẽ biểu đồ
-                            if n_targets > 1:
-                                selected_feature = st.selectbox(
-                                    "Chọn feature để hiển thị biểu đồ:",
-                                    feature_names,
-                                    index=0
-                                )
-                                feature_idx = feature_names.index(selected_feature)
-                                pred_values = predictions[:, feature_idx]
-                            else:
-                                pred_values = predictions.flatten()
-                                selected_feature = feature_names[0] if feature_names else "Giá trị dự đoán"
-                            
-                            # Biểu đồ
-                            fig = make_subplots(
-                                rows=1, cols=1,
-                                subplot_titles=(f'Dự đoán Tương lai - {selected_feature}')
-                            )
-                            
-                            # Dữ liệu lịch sử (nếu có thể lấy feature tương ứng)
-                            hist_dates = pd.date_range(
-                                end=pd.Timestamp.now(),
-                                periods=len(historical_data),
-                                freq='D'
-                            )
-                            
-                            if historical_data.ndim == 2 and historical_data.shape[1] > feature_idx:
-                                hist_values = historical_data[:, feature_idx]
-                            elif historical_data.ndim == 1:
-                                hist_values = historical_data
-                            else:
-                                # Lấy cột đầu tiên hoặc trung bình
-                                hist_values = historical_data[:, 0] if historical_data.ndim == 2 else historical_data
-                            
-                            fig.add_trace(
-                                go.Scatter(
-                                    x=hist_dates,
-                                    y=hist_values,
-                                    mode='lines',
-                                    name='Dữ liệu lịch sử',
-                                    line=dict(color='blue', width=2)
-                                ),
-                                row=1, col=1
-                            )
-                            
-                            # Dự đoán
-                            fig.add_trace(
-                                go.Scatter(
-                                    x=future_dates,
-                                    y=pred_values,
-                                    mode='lines',
-                                    name='Dự đoán',
-                                    line=dict(color='red', width=2, dash='dash')
-                                ),
-                                row=1, col=1
-                            )
-                            
-                            fig.update_layout(
-                                height=500,
-                                title_text=f"Biểu đồ Dự đoán - {selected_feature}",
-                                showlegend=True
-                            )
-                            
-                            st.plotly_chart(fig, use_container_width=True)
-                            
-                            # Thống kê
-                            col_stat1, col_stat2, col_stat3 = st.columns(3)
-                            with col_stat1:
-                                st.metric("Giá trị trung bình", f"{np.mean(pred_values):.2f}")
-                            with col_stat2:
-                                st.metric("Giá trị tối đa", f"{np.max(pred_values):.2f}")
-                            with col_stat3:
-                                st.metric("Giá trị tối thiểu", f"{np.min(pred_values):.2f}")
-                            
-                            # Hiển thị thống kê tổng hợp cho tất cả features
-                            if n_targets > 1:
-                                st.subheader("📈 Thống kê tổng hợp tất cả features")
-                                summary_stats = pd.DataFrame({
-                                    'Feature': feature_names,
-                                    'Mean': [np.mean(predictions[:, i]) for i in range(n_targets)],
-                                    'Max': [np.max(predictions[:, i]) for i in range(n_targets)],
-                                    'Min': [np.min(predictions[:, i]) for i in range(n_targets)]
-                                })
-                                st.dataframe(summary_stats, use_container_width=True)
+                            # Lưu kết quả vào session state
+                            st.session_state.lstm_df_predictions = df_predictions
                         else:
                             st.error("❌ Không thể thực hiện dự đoán")
                 else:
@@ -905,160 +774,339 @@ with tab1:
             else:
                 st.warning("⚠️ Vui lòng nhập dữ liệu lịch sử")
 
+    # === Hiển thị kết quả dự đoán (bên ngoài button để không bị mất khi chuyển chỉ số) ===
+    if st.session_state.get('lstm_df_predictions') is not None:
+        df_display = st.session_state.lstm_df_predictions
+        predictions = st.session_state.lstm_predictions
+        feature_names = st.session_state.lstm_feature_names
+        future_dates = st.session_state.lstm_future_dates
+        n_targets = st.session_state.lstm_n_targets
+        hist_data = st.session_state.lstm_historical_data
+
+        # Hiển thị bảng kết quả
+        st.dataframe(df_display, use_container_width=True)
+
+        # Thống kê về khả năng nuôi trồng
+        if 'Khả năng Nuôi trồng' in df_display.columns:
+            st.subheader("📊 Thống kê Khả năng Nuôi trồng")
+            col_stat1, col_stat2, col_stat3 = st.columns(3)
+            with col_stat1:
+                good_count = (df_display['Mức độ'] == 'Tốt').sum()
+                st.metric("🟢 Tốt", f"{good_count}/{len(df_display)}")
+            with col_stat2:
+                medium_count = (df_display['Mức độ'] == 'Trung bình').sum()
+                st.metric("🟡 Trung bình", f"{medium_count}/{len(df_display)}")
+            with col_stat3:
+                poor_count = (df_display['Mức độ'] == 'Kém').sum()
+                st.metric("🔴 Kém", f"{poor_count}/{len(df_display)}")
+
+            # Biểu đồ khả năng nuôi trồng theo thời gian
+            st.subheader("📈 Khả năng Nuôi trồng theo thời gian")
+
+            # Chuyển mức độ sang giá trị số để vẽ biểu đồ
+            level_map = {'Kém': 0, 'Trung bình': 1, 'Tốt': 2}
+            level_values = df_display['Mức độ'].map(level_map).values
+            confidence_values = df_display['Độ tin cậy (%)'].values
+
+            fig_aqua = make_subplots(
+                rows=2, cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.08,
+                subplot_titles=('Mức độ nuôi trồng', 'Độ tin cậy (%)'),
+                row_heights=[0.5, 0.5]
+            )
+
+            # Tô màu nền theo mức độ
+            colors = []
+            for level in df_display['Mức độ'].values:
+                if level == 'Tốt':
+                    colors.append('#2ca02c')
+                elif level == 'Trung bình':
+                    colors.append('#ff7f0e')
+                else:
+                    colors.append('#d62728')
+
+            # Biểu đồ cột mức độ nuôi trồng
+            fig_aqua.add_trace(
+                go.Bar(
+                    x=future_dates,
+                    y=level_values,
+                    marker_color=colors,
+                    name='Mức độ',
+                    hovertext=[f"{m} ({c:.1f}%)" for m, c in zip(df_display['Mức độ'].values, confidence_values)],
+                    hoverinfo='text+x'
+                ),
+                row=1, col=1
+            )
+
+            # Biểu đồ đường độ tin cậy
+            fig_aqua.add_trace(
+                go.Scatter(
+                    x=future_dates,
+                    y=confidence_values,
+                    mode='lines+markers',
+                    name='Độ tin cậy',
+                    line=dict(color='#1f77b4', width=2),
+                    marker=dict(size=4)
+                ),
+                row=2, col=1
+            )
+
+            fig_aqua.update_yaxes(
+                tickvals=[0, 1, 2],
+                ticktext=['Kém', 'Trung bình', 'Tốt'],
+                range=[-0.5, 2.5],
+                row=1, col=1
+            )
+            fig_aqua.update_yaxes(
+                title_text='%',
+                range=[0, 105],
+                row=2, col=1
+            )
+
+            fig_aqua.update_layout(
+                height=500,
+                showlegend=False
+            )
+
+            st.plotly_chart(fig_aqua, use_container_width=True)
+
+        # Cho phép chọn chỉ số để vẽ biểu đồ
+        if n_targets > 1:
+            selected_feature = st.selectbox(
+                "Chọn chỉ số để hiển thị biểu đồ:",
+                feature_names,
+                index=0,
+                key="lstm_feature_select"
+            )
+            feature_idx = feature_names.index(selected_feature)
+            pred_values = predictions[:, feature_idx]
+        else:
+            pred_values = predictions.flatten()
+            feature_idx = 0
+            selected_feature = feature_names[0] if feature_names else "Giá trị dự đoán"
+
+        # Biểu đồ
+        fig = make_subplots(
+            rows=1, cols=1,
+            subplot_titles=(f'Dự đoán Tương lai - {selected_feature}',)
+        )
+
+        # Dữ liệu lịch sử
+        hist_dates = pd.date_range(
+            end=pd.Timestamp.now(),
+            periods=len(hist_data),
+            freq='D'
+        )
+
+        if hist_data.ndim == 2 and hist_data.shape[1] > feature_idx:
+            hist_values = hist_data[:, feature_idx]
+        elif hist_data.ndim == 1:
+            hist_values = hist_data
+        else:
+            hist_values = hist_data[:, 0] if hist_data.ndim == 2 else hist_data
+
+        fig.add_trace(
+            go.Scatter(
+                x=hist_dates,
+                y=hist_values,
+                mode='lines',
+                name='Dữ liệu lịch sử',
+                line=dict(color='blue', width=2)
+            ),
+            row=1, col=1
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=future_dates,
+                y=pred_values,
+                mode='lines',
+                name='Dự đoán',
+                line=dict(color='red', width=2, dash='dash')
+            ),
+            row=1, col=1
+        )
+
+        fig.update_layout(
+            height=500,
+            title_text=f"Biểu đồ Dự đoán - {selected_feature}",
+            showlegend=True
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+
+        # Thống kê cho chỉ số được chọn
+        col_s1, col_s2, col_s3 = st.columns(3)
+        with col_s1:
+            st.metric("Giá trị trung bình", f"{np.mean(pred_values):.2f}")
+        with col_s2:
+            st.metric("Giá trị tối đa", f"{np.max(pred_values):.2f}")
+        with col_s3:
+            st.metric("Giá trị tối thiểu", f"{np.min(pred_values):.2f}")
+
+        # Thống kê tổng hợp tất cả features
+        if n_targets > 1:
+            st.subheader("📈 Thống kê tổng hợp tất cả chỉ số")
+            summary_stats = pd.DataFrame({
+                'Chỉ số': feature_names,
+                'Trung bình': [np.mean(predictions[:, i]) for i in range(n_targets)],
+                'Lớn nhất': [np.max(predictions[:, i]) for i in range(n_targets)],
+                'Nhỏ nhất': [np.min(predictions[:, i]) for i in range(n_targets)]
+            })
+            st.dataframe(summary_stats, use_container_width=True)
+
 # Tab 2: Khả năng nuôi trồng với MLP
+# Thứ tự 19 features đúng theo dữ liệu training MLP:
+# 0: Unionised Ammonia, 1: Temperature, 2: Suspended Solids, 3: Secchi Disc Depth,
+# 4: Salinity, 5: pH, 6: Orthophosphate Phosphorus, 7: Faecal Coliforms,
+# 8: Dissolved Oxygen, 9: BOD, 10: Zinc, 11: Total Cyanide,
+# 12: Mercury, 13: Lead, 14: Copper, 15: Chromium,
+# 16: Chemical Oxygen Demand, 17: Cadmium, 18: Arsenic
 with tab2:
     st.header("Đánh giá Khả năng Nuôi trồng")
-    st.markdown("Nhập thông tin mẫu nước để đánh giá khả năng nuôi trồng")
-    
+    st.markdown("Nhập 19 chỉ số chất lượng nước để đánh giá khả năng nuôi trồng thủy sản")
+
     col1, col2 = st.columns([1, 1])
-    
+
     with col1:
-        st.subheader("Thông tin mẫu nước")
-        
-        # Các thông số phổ biến cho đánh giá nuôi trồng thủy sản (10 features đầu)
-        temperature = st.number_input("🌡️ Nhiệt độ nước (°C):", min_value=0.0, max_value=50.0, value=25.0, step=0.1)
-        ph = st.number_input("🧪 Độ pH:", min_value=0.0, max_value=14.0, value=8.0, step=0.1)
-        dissolved_oxygen = st.number_input("💨 Oxy hòa tan (mg/L):", min_value=0.0, max_value=20.0, value=8.0, step=0.1)
-        ammonia = st.number_input("☁️ Amoniac (mg/L):", min_value=0.0, max_value=10.0, value=0.001, step=0.1)
-        nitrite = st.number_input("🧬 Nitrite (mg/L):", min_value=0.0, max_value=5.0, value=0.1, step=0.01)
-        nitrate = st.number_input("⚗️ Nitrate (mg/L):", min_value=0.0, max_value=100.0, value=10.0, step=0.1)
-        turbidity = st.number_input("🌫️ Độ đục (NTU):", min_value=0.0, max_value=100.0, value=5.0, step=0.1)
-        salinity = st.number_input("🧂 Độ mặn (ppt):", min_value=0.0, max_value=50.0, value=0.0, step=0.1)
-        alkalinity = st.number_input("⚖️ Độ kiềm (mg/L):", min_value=0.0, max_value=500.0, value=100.0, step=1.0)
-        hardness = st.number_input("💎 Độ cứng (mg/L):", min_value=0.0, max_value=500.0, value=150.0, step=1.0)
-    
+        st.subheader("Chỉ số chất lượng nước")
+        ammonia = st.number_input("Unionised Ammonia (mg/L):", min_value=0.0, max_value=1.0, value=0.004, step=0.001, format="%.4f", key="mlp_ammonia")
+        temperature = st.number_input("Temperature (°C):", min_value=0.0, max_value=50.0, value=23.4, step=0.1, key="mlp_temp")
+        suspended_solids = st.number_input("Suspended Solids (mg/L):", min_value=0.0, max_value=200.0, value=5.8, step=0.1, key="mlp_ss")
+        secchi_depth = st.number_input("Secchi Disc Depth (M):", min_value=0.0, max_value=20.0, value=2.7, step=0.1, key="mlp_secchi")
+        salinity = st.number_input("Salinity (psu):", min_value=0.0, max_value=50.0, value=31.0, step=0.1, key="mlp_salinity")
+        ph = st.number_input("pH:", min_value=0.0, max_value=14.0, value=8.0, step=0.1, key="mlp_ph")
+        orthophosphate = st.number_input("Orthophosphate Phosphorus (mg/L):", min_value=0.0, max_value=1.0, value=0.022, step=0.001, format="%.4f", key="mlp_phosphate")
+        faecal_coliforms = st.number_input("Faecal Coliforms (cfu/100mL):", min_value=0.0, max_value=100000.0, value=100.0, step=10.0, key="mlp_coliform")
+        dissolved_oxygen = st.number_input("Dissolved Oxygen (mg/L):", min_value=0.0, max_value=20.0, value=6.1, step=0.1, key="mlp_do")
+        bod = st.number_input("5-day Biochemical Oxygen Demand (mg/L):", min_value=0.0, max_value=50.0, value=0.9, step=0.1, key="mlp_bod")
+
     with col2:
-        st.subheader("Thông tin bổ sung")
-        
-        # Các thông số bổ sung (10 features tiếp theo để đủ 20)
-        tds = st.number_input("📊 TDS (mg/L):", min_value=0.0, max_value=2000.0, value=300.0, step=1.0)
-        conductivity = st.number_input("⚡ Độ dẫn điện (μS/cm):", min_value=0.0, max_value=5000.0, value=500.0, step=1.0)
-        bod = st.number_input("🫧 BOD (mg/L):", min_value=0.0, max_value=50.0, value=3.0, step=0.1)
-        cod = st.number_input("🧪 COD (mg/L):", min_value=0.0, max_value=200.0, value=20.0, step=0.1)
-        tss = st.number_input("🌊 TSS (mg/L):", min_value=0.0, max_value=500.0, value=10.0, step=0.1)
-        phosphate = st.number_input("🔬 Phosphate (mg/L):", min_value=0.0, max_value=10.0, value=0.5, step=0.01)
-        coliform = st.number_input("🦠 Coliform (MPN/100ml):", min_value=0.0, max_value=10000.0, value=100.0, step=1.0)
-        chlorophyll = st.number_input("🌿 Chlorophyll-a (μg/L):", min_value=0.0, max_value=100.0, value=5.0, step=0.1)
-        secchi_depth = st.number_input("📏 Độ sâu Secchi (m):", min_value=0.0, max_value=10.0, value=1.5, step=0.1)
-        water_depth = st.number_input("💧 Độ sâu nước (m):", min_value=0.0, max_value=50.0, value=2.0, step=0.1)
-        
-        st.markdown("---")
-        st.subheader("Kết quả đánh giá")
-        
-        if st.button("🔍 Đánh giá Khả năng Nuôi trồng", type="primary", use_container_width=True):
-            if mlp_model is not None:
-                with st.spinner("Đang đánh giá..."):
-                    # Tạo feature vector với đủ 19 features (model thực tế cần 19)
-                    features = [
-                        temperature, ph, dissolved_oxygen, ammonia, nitrite,
-                        nitrate, turbidity, salinity, alkalinity, hardness,
-                        tds, conductivity, bod, cod, tss,
-                        phosphate, coliform, chlorophyll, secchi_depth
-                        # Bỏ water_depth để đủ 19 features
-                    ]
-                    
-                    # Gọi hàm dự đoán
-                    predicted_class, probability = predict_aquaculture_capability(mlp_model, features)
-                    
-                    if predicted_class is not None:
-                        st.success("✅ Đánh giá thành công!")
-                        
-                        # Hiển thị kết quả
-                        st.markdown('<div class="prediction-box">', unsafe_allow_html=True)
-                        
-                        # Xác định mức độ dựa trên class (0=Kém, 1=Trung bình, 2=Tốt)
-                        class_names = ["🔴 Kém", "🟡 Trung bình", "🟢 Tốt"]
-                        class_descriptions = [
-                            "Mẫu nước không phù hợp, cần xử lý trước khi nuôi trồng",
-                            "Mẫu nước có thể nuôi trồng nhưng cần theo dõi",
-                            "Mẫu nước phù hợp cho nuôi trồng thủy sản"
-                        ]
-                        colors = ["red", "orange", "green"]
-                        
-                        capability_level = class_names[predicted_class]
-                        capability_desc = class_descriptions[predicted_class]
-                        color = colors[predicted_class]
-                        
-                        st.markdown(f"### {capability_level}")
-                        st.markdown(f"**{capability_desc}**")
-                        
-                        # Hiển thị thông tin
-                        col_score1, col_score2 = st.columns(2)
-                        with col_score1:
-                            st.metric("Mức độ", class_names[predicted_class].split()[1])
-                        with col_score2:
-                            st.metric("Độ tin cậy", f"{probability*100:.2f}%",
-                                     help="Xác suất từ mô hình MLP về độ chắc chắn của kết quả phân loại. Giá trị càng cao (gần 100%) nghĩa là mô hình càng tự tin về kết quả.")
-                        
-                        # Thanh tiến trình
-                        st.progress(probability)
-                        
-                        st.markdown('</div>', unsafe_allow_html=True)
-                        
-                        # Biểu đồ radar cho các chỉ số
-                        fig = go.Figure()
-                        
-                        categories = ['Nhiệt độ', 'pH', 'Oxy', 'Amoniac', 'Nitrite', 
-                                    'Nitrate', 'Độ đục', 'Độ mặn', 'Độ kiềm', 'Độ cứng']
-                        values = [
-                            min(temperature/30, 1.0) * 100,
-                            min(ph/14, 1.0) * 100,
-                            min(dissolved_oxygen/10, 1.0) * 100,
-                            max(0, (1 - ammonia/5)) * 100,
-                            max(0, (1 - nitrite/2)) * 100,
-                            min(nitrate/50, 1.0) * 100,
-                            max(0, (1 - turbidity/50)) * 100,
-                            min(salinity/35, 1.0) * 100,
-                            min(alkalinity/200, 1.0) * 100,
-                            min(hardness/300, 1.0) * 100
-                        ]
-                        
-                        fig.add_trace(go.Scatterpolar(
-                            r=values,
-                            theta=categories,
-                            fill='toself',
-                            name='Chỉ số mẫu nước'
-                        ))
-                        
-                        fig.update_layout(
-                            polar=dict(
-                                radialaxis=dict(
-                                    visible=True,
-                                    range=[0, 100]
-                                )),
-                            showlegend=True,
-                            title="Biểu đồ Radar - Chỉ số Mẫu nước"
-                        )
-                        
-                        st.plotly_chart(fig, use_container_width=True)
-                        
-                        # Khuyến nghị dựa trên class
-                        st.subheader("💡 Khuyến nghị")
-                        if predicted_class == 0:  # Kém
-                            st.warning("""
-                            - Kiểm tra và điều chỉnh các thông số nước
-                            - Xử lý nước trước khi sử dụng
-                            - Tham khảo ý kiến chuyên gia
-                            - Cải thiện chất lượng nước trước khi nuôi trồng
-                            """)
-                        elif predicted_class == 1:  # Trung bình
-                            st.info("""
-                            - Theo dõi thường xuyên các chỉ số
-                            - Điều chỉnh nhẹ các thông số nếu cần
-                            - Duy trì chất lượng nước ổn định
-                            - Kiểm tra định kỳ để đảm bảo an toàn
-                            """)
-                        else:  # Tốt (class 2)
-                            st.success("""
-                            - Mẫu nước phù hợp cho nuôi trồng
-                            - Duy trì các chỉ số hiện tại
-                            - Theo dõi định kỳ để đảm bảo chất lượng
-                            - Có thể bắt đầu nuôi trồng với mẫu nước này
-                            """)
-                    else:
-                        st.error("❌ Không thể thực hiện đánh giá")
-            else:
-                st.error("❌ Mô hình MLP chưa được load")
+        st.subheader("Chỉ số trầm tích & kim loại")
+        zinc = st.number_input("Zinc (mg/kg):", min_value=0.0, max_value=1000.0, value=128.0, step=1.0, key="mlp_zinc")
+        total_cyanide = st.number_input("Total Cyanide (mg/kg):", min_value=0.0, max_value=1.0, value=0.09, step=0.01, key="mlp_cyanide")
+        mercury = st.number_input("Mercury (mg/kg):", min_value=0.0, max_value=5.0, value=0.19, step=0.01, key="mlp_mercury")
+        lead = st.number_input("Lead (mg/kg):", min_value=0.0, max_value=200.0, value=48.0, step=1.0, key="mlp_lead")
+        copper = st.number_input("Copper (mg/kg):", min_value=0.0, max_value=500.0, value=60.0, step=1.0, key="mlp_copper")
+        chromium = st.number_input("Chromium (mg/kg):", min_value=0.0, max_value=200.0, value=35.0, step=1.0, key="mlp_chromium")
+        cod = st.number_input("Chemical Oxygen Demand (mg/kg):", min_value=0.0, max_value=100000.0, value=15760.0, step=100.0, key="mlp_cod")
+        cadmium = st.number_input("Cadmium (mg/kg):", min_value=0.0, max_value=10.0, value=0.50, step=0.01, key="mlp_cadmium")
+        arsenic = st.number_input("Arsenic (mg/kg):", min_value=0.0, max_value=50.0, value=8.2, step=0.1, key="mlp_arsenic")
+
+    st.markdown("---")
+
+    if st.button("Đánh giá Khả năng Nuôi trồng", type="primary", use_container_width=True):
+        if mlp_model is not None:
+            with st.spinner("Đang đánh giá..."):
+                # Tạo feature vector đúng thứ tự training (19 features)
+                features = [
+                    ammonia, temperature, suspended_solids, secchi_depth,
+                    salinity, ph, orthophosphate, faecal_coliforms,
+                    dissolved_oxygen, bod, zinc, total_cyanide,
+                    mercury, lead, copper, chromium,
+                    cod, cadmium, arsenic
+                ]
+
+                # Dự đoán (truyền scaler để chuẩn hóa)
+                predicted_class, probability = predict_aquaculture_capability(mlp_model, features, mlp_scaler)
+
+                if predicted_class is not None:
+                    # Lưu kết quả vào session state
+                    st.session_state.mlp_result = {
+                        'predicted_class': predicted_class,
+                        'probability': probability,
+                        'features': features
+                    }
+                else:
+                    st.error("Không thể thực hiện đánh giá")
+        else:
+            st.error("Mô hình MLP chưa được load")
+
+    # Hiển thị kết quả (bên ngoài button để không bị mất)
+    if st.session_state.get('mlp_result') is not None:
+        result = st.session_state.mlp_result
+        predicted_class = result['predicted_class']
+        probability = result['probability']
+        features = result['features']
+
+        class_names = ["Kém", "Trung bình", "Tốt"]
+        class_icons = ["🔴", "🟡", "🟢"]
+        class_descriptions = [
+            "Mẫu nước không phù hợp, cần xử lý trước khi nuôi trồng",
+            "Mẫu nước có thể nuôi trồng nhưng cần theo dõi",
+            "Mẫu nước phù hợp cho nuôi trồng thủy sản"
+        ]
+
+        st.markdown(f"### {class_icons[predicted_class]} {class_names[predicted_class]}")
+        st.markdown(f"**{class_descriptions[predicted_class]}**")
+
+        col_score1, col_score2 = st.columns(2)
+        with col_score1:
+            st.metric("Mức độ", class_names[predicted_class])
+        with col_score2:
+            st.metric("Độ tin cậy", f"{probability*100:.2f}%",
+                     help="Xác suất từ mô hình MLP về độ chắc chắn của kết quả phân loại.")
+
+        st.progress(probability)
+
+        # Biểu đồ radar cho các chỉ số chính
+        fig = go.Figure()
+
+        radar_labels = ['Nhiệt độ', 'pH', 'DO', 'Ammonia', 'Salinity',
+                       'Secchi', 'BOD', 'SS', 'Phosphate', 'Coliform']
+        # Chuẩn hóa về thang 0-100 dựa trên khoảng giá trị thực tế
+        radar_values = [
+            min(features[1] / 35, 1.0) * 100,      # Temperature
+            min(features[5] / 14, 1.0) * 100,       # pH
+            min(features[8] / 10, 1.0) * 100,       # DO
+            max(0, (1 - features[0] / 0.05)) * 100,  # Ammonia (thấp = tốt)
+            min(features[4] / 40, 1.0) * 100,       # Salinity
+            min(features[3] / 5, 1.0) * 100,        # Secchi
+            max(0, (1 - features[9] / 5)) * 100,     # BOD (thấp = tốt)
+            max(0, (1 - features[2] / 30)) * 100,    # SS (thấp = tốt)
+            max(0, (1 - features[6] / 0.1)) * 100,   # Phosphate (thấp = tốt)
+            max(0, (1 - min(features[7], 5000) / 5000)) * 100  # Coliform (thấp = tốt)
+        ]
+
+        fig.add_trace(go.Scatterpolar(
+            r=radar_values,
+            theta=radar_labels,
+            fill='toself',
+            name='Chỉ số mẫu nước'
+        ))
+
+        fig.update_layout(
+            polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
+            showlegend=True,
+            title="Biểu đồ Radar - Chỉ số Mẫu nước"
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+
+        # Khuyến nghị
+        st.subheader("Khuyến nghị")
+        if predicted_class == 0:
+            st.warning("""
+            - Kiểm tra và điều chỉnh các thông số nước
+            - Xử lý nước trước khi sử dụng
+            - Tham khảo ý kiến chuyên gia
+            - Cải thiện chất lượng nước trước khi nuôi trồng
+            """)
+        elif predicted_class == 1:
+            st.info("""
+            - Theo dõi thường xuyên các chỉ số
+            - Điều chỉnh nhẹ các thông số nếu cần
+            - Duy trì chất lượng nước ổn định
+            - Kiểm tra định kỳ để đảm bảo an toàn
+            """)
+        else:
+            st.success("""
+            - Mẫu nước phù hợp cho nuôi trồng
+            - Duy trì các chỉ số hiện tại
+            - Theo dõi định kỳ để đảm bảo chất lượng
+            - Có thể bắt đầu nuôi trồng với mẫu nước này
+            """)
 
 # Tab 3: Tổng hợp
 with tab3:
